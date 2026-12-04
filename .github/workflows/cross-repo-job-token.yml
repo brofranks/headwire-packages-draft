@@ -1,0 +1,72 @@
+name: Cross-repository package provenance probe
+on:
+  push:
+    branches:
+      - rehearsal/cross-repo-job-token-20261204
+
+jobs:
+  probe:
+    name: Read public release and verify package provenance
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    permissions:
+      contents: read
+      attestations: read
+    env:
+      GH_TOKEN: ${{ github.token }}
+      SOURCE_REPOSITORY: brofranks/headwire
+      SOURCE_WORKFLOW: .github/workflows/release.yml
+      TAG: v0.3.0
+    steps:
+      - name: List public releases with the publisher API call
+        shell: bash
+        run: |
+          gh --version
+          gh api --paginate --slurp "repos/$SOURCE_REPOSITORY/releases" > "$RUNNER_TEMP/releases.json"
+          jq -e --arg tag "$TAG" '
+            .[][] | select(.tag_name == $tag) |
+            select(.draft == false and .prerelease == false and .immutable == true) |
+            {tag_name, draft, prerelease, immutable}
+          ' "$RUNNER_TEMP/releases.json"
+      - name: Download all four Linux packages and SHA256SUMS
+        shell: bash
+        run: |
+          args=(release download "$TAG" --repo "$SOURCE_REPOSITORY" --dir "$RUNNER_TEMP/packages")
+          args+=(--pattern SHA256SUMS)
+          for arch in amd64 arm64; do
+            for kind in deb rpm; do
+              args+=(--pattern "headwire_${TAG}_linux_${arch}.${kind}")
+            done
+          done
+          gh "${args[@]}"
+          cd "$RUNNER_TEMP/packages"
+          for arch in amd64 arm64; do
+            for kind in deb rpm; do
+              name="headwire_${TAG}_linux_${arch}.${kind}"
+              test -f "$name"
+              awk -v name="$name" '
+                $2 == name || $2 == "./" name || $2 == "*" name || $2 == "*./" name {
+                  print
+                  count++
+                }
+                END { if (count != 1) exit 1 }
+              ' SHA256SUMS | sha256sum --check
+            done
+          done
+      - name: Verify provenance with the publisher constraints
+        shell: bash
+        run: |
+          cd "$RUNNER_TEMP/packages"
+          result=0
+          for arch in amd64 arm64; do
+            for kind in deb rpm; do
+              name="headwire_${TAG}_linux_${arch}.${kind}"
+              echo "Verifying $name"
+              gh attestation verify "$name" \
+                --repo "$SOURCE_REPOSITORY" \
+                --signer-workflow "$SOURCE_REPOSITORY/$SOURCE_WORKFLOW" \
+                --source-ref "refs/tags/$TAG" \
+                --deny-self-hosted-runners || result=1
+            done
+          done
+          exit "$result"
